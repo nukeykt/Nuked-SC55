@@ -1,6 +1,10 @@
 # Nuked SC-55
 Roland SC-55 emulator, by nukeykt.
 
+Discord server: https://discord.gg/3hvWs3J2BV
+
+If you want support my work, you can donate on boosty: https://boosty.to/nukeykt
+
 Supported models:
 - SC-55mk2/SC-155mk2 (v1.01 firmware is confirmed to work)
 - SC-55mk1 (v1.0/v1.21/v2.0 firmwares are confirmed to work)
@@ -11,6 +15,9 @@ Supported models:
 - SCB-55/RLP-3194
 - RLP-3237
 - SC-155
+
+Planned:
+- SC-88
 
 Special thanks:
 - John McMaster: SC-55 PCM chip decap.
