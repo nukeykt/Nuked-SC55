@@ -1,5 +1,5 @@
 # Nuked SC-55
-Roland SC-55 emulator, by nukeykt.
+Roland SC-55 emulator, by [nukeykt](https://github.com/nukeykt).
 
 Discord server: https://discord.gg/3hvWs3J2BV
 
