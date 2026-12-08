@@ -16,8 +16,13 @@
  */
 #include <stdio.h>
 #include <string.h>
-#define SDL_MAIN_HANDLED
-#include "SDL.h"
+#include <algorithm>
+#include <climits>
+#include <cstdlib>
+#include <string>
+#include <vector>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
 #include "mcu.h"
 #include "mcu_opcodes.h"
 #include "mcu_interrupt.h"
@@ -26,12 +31,10 @@
 #include "lcd.h"
 #include "submcu.h"
 #include "midi.h"
-#include "utf8main.h"
 #include "utils/files.h"
 
 #if __linux__
 #include <unistd.h>
-#include <limits.h>
 #endif
 
 const char* rs_name[ROM_SET_COUNT] = {
@@ -125,14 +128,15 @@ static const int CARDRAM_SIZE = 0x8000; // JV880 only
 static const int ROMSM_SIZE = 0x1000;
 
 
-static int audio_buffer_size;
-static int audio_page_size;
-static short *sample_buffer;
-
-static int sample_read_ptr;
-static int sample_write_ptr;
-
-static SDL_AudioDeviceID sdl_audio;
+static const int audio_frame_bytes = 2 * sizeof(int16_t);
+static const int default_audio_page_bytes = 512;
+static const int default_audio_page_count = 32;
+static int audio_page_bytes;
+static int audio_requested_bytes;
+static SDL_AtomicInt audio_queue_limit;
+static SDL_AudioDeviceID audio_device;
+static std::vector<int16_t> sample_buffer;
+static SDL_AudioStream *audio_stream;
 
 void MCU_ErrorTrap(void)
 {
@@ -159,7 +163,7 @@ static uint8_t ad_nibble = 0x00;
 static uint8_t sw_pos = 3;
 static uint8_t io_sd = 0x00;
 
-SDL_atomic_t mcu_button_pressed = { 0 };
+SDL_AtomicInt mcu_button_pressed = { 0 };
 
 uint8_t RCU_Read(void)
 {
@@ -445,7 +449,7 @@ uint8_t MCU_DeviceRead(uint32_t address)
         if (!mcu_jv880) return 0xff;
 
         uint8_t data = 0xff;
-        uint32_t button_pressed = (uint32_t)SDL_AtomicGet(&mcu_button_pressed);
+        uint32_t button_pressed = (uint32_t)SDL_GetAtomicInt(&mcu_button_pressed);
 
         if (io_sd == 0b11111011)
             data &= ((button_pressed >> 0) & 0b11111) ^ 0xFF;
@@ -623,7 +627,7 @@ uint8_t MCU_Read(uint32_t address)
                     LCD_Enable((io_sd & 8) != 0);
 
                     uint8_t data = 0xff;
-                    uint32_t button_pressed = (uint32_t)SDL_AtomicGet(&mcu_button_pressed);
+                    uint32_t button_pressed = (uint32_t)SDL_GetAtomicInt(&mcu_button_pressed);
 
                     if ((io_sd & 1) == 0)
                         data &= ((button_pressed >> 0) & 255) ^ 255;
@@ -982,9 +986,9 @@ void MCU_UpdateUART_TX(void)
     // printf("tx:%x\n", dev_register[DEV_TDR]);
 }
 
-static bool work_thread_run = false;
+static SDL_AtomicInt work_thread_run = { 0 };
 
-static SDL_mutex *work_thread_lock;
+static SDL_Mutex *work_thread_lock;
 
 void MCU_WorkThread_Lock(void)
 {
@@ -996,92 +1000,128 @@ void MCU_WorkThread_Unlock(void)
     SDL_UnlockMutex(work_thread_lock);
 }
 
-int SDLCALL work_thread(void* data)
+static void MCU_Step()
 {
-    work_thread_lock = SDL_CreateMutex();
+    if (!mcu.ex_ignore)
+        MCU_Interrupt_Handle();
+    else
+        mcu.ex_ignore = 0;
 
-    MCU_WorkThread_Lock();
-    while (work_thread_run)
+    if (!mcu.sleep)
+        MCU_ReadInstruction();
+
+    mcu.cycles += 12; // FIXME: assume 12 cycles per instruction
+
+    // if (mcu.cycles % 24000000 == 0)
+    //     printf("seconds: %i\n", (int)(mcu.cycles / 24000000));
+
+    PCM_Update(mcu.cycles);
+
+    TIMER_Clock(mcu.cycles);
+
+    if (!mcu_mk1 && !mcu_jv880 && !mcu_scb55)
+        SM_Update(mcu.cycles);
+    else
     {
-        if (pcm.config_reg_3c & 0x40)
-            sample_write_ptr &= ~3;
-        else
-            sample_write_ptr &= ~1;
-        if (sample_read_ptr == sample_write_ptr)
+        MCU_UpdateUART_RX();
+        MCU_UpdateUART_TX();
+    }
+
+    MCU_UpdateAnalog(mcu.cycles);
+
+    if (mcu_mk1)
+    {
+        if (ga_lcd_counter)
         {
-            MCU_WorkThread_Unlock();
-            while (sample_read_ptr == sample_write_ptr)
+            ga_lcd_counter--;
+            if (ga_lcd_counter == 0)
             {
-                SDL_Delay(1);
-            }
-            MCU_WorkThread_Lock();
-        }
-
-        if (!mcu.ex_ignore)
-            MCU_Interrupt_Handle();
-        else
-            mcu.ex_ignore = 0;
-
-        if (!mcu.sleep)
-            MCU_ReadInstruction();
-
-        mcu.cycles += 12; // FIXME: assume 12 cycles per instruction
-
-        // if (mcu.cycles % 24000000 == 0)
-        //     printf("seconds: %i\n", (int)(mcu.cycles / 24000000));
-
-        PCM_Update(mcu.cycles);
-
-        TIMER_Clock(mcu.cycles);
-
-        if (!mcu_mk1 && !mcu_jv880 && !mcu_scb55)
-            SM_Update(mcu.cycles);
-        else
-        {
-            MCU_UpdateUART_RX();
-            MCU_UpdateUART_TX();
-        }
-
-        MCU_UpdateAnalog(mcu.cycles);
-
-        if (mcu_mk1)
-        {
-            if (ga_lcd_counter)
-            {
-                ga_lcd_counter--;
-                if (ga_lcd_counter == 0)
-                {
-                    MCU_GA_SetGAInt(1, 0);
-                    MCU_GA_SetGAInt(1, 1);
-                }
+                MCU_GA_SetGAInt(1, 0);
+                MCU_GA_SetGAInt(1, 1);
             }
         }
     }
-    MCU_WorkThread_Unlock();
-
-    SDL_DestroyMutex(work_thread_lock);
-
-    return 0;
 }
 
-static void MCU_Run()
+static int SDLCALL work_thread(void*)
 {
-    bool working = true;
+    const size_t page_samples = audio_page_bytes / sizeof(int16_t);
+    bool audio_started = false;
 
-    work_thread_run = true;
-    SDL_Thread *thread = SDL_CreateThread(work_thread, "work thread", 0);
-
-    while (working)
+    for (;;)
     {
-        if(LCD_QuitRequested())
-            working = false;
+        if (!SDL_GetAtomicInt(&work_thread_run))
+            return 0;
 
-        LCD_Update();
+        const int queued = SDL_GetAudioStreamQueued(audio_stream);
+        if (queued < 0)
+            break;
+        const int queue_limit = SDL_GetAtomicInt(&audio_queue_limit);
+        if (queued > queue_limit - audio_page_bytes)
+        {
+            SDL_Delay(1);
+            continue;
+        }
+
+        MCU_WorkThread_Lock();
+        // Yield the LCD lock even when the firmware is not producing audio yet.
+        for (int step = 0; step < 1024 && sample_buffer.size() < page_samples; ++step)
+            MCU_Step();
+        MCU_WorkThread_Unlock();
+
+        if (sample_buffer.size() < page_samples)
+            continue;
+        if (!SDL_PutAudioStreamData(audio_stream, sample_buffer.data(), audio_page_bytes))
+            break;
+        sample_buffer.erase(sample_buffer.begin(), sample_buffer.begin() + page_samples);
+
+        // Prefill the queue before the first device read.
+        if (!audio_started && queued + audio_page_bytes > queue_limit - audio_page_bytes)
+        {
+            if (!SDL_ResumeAudioDevice(audio_device))
+                break;
+            audio_started = true;
+        }
+    }
+
+    fprintf(stderr, "ERROR: Audio stream failed: %s\n", SDL_GetError());
+    SDL_SetAtomicInt(&work_thread_run, 0);
+    return 1;
+}
+
+static bool MCU_Run()
+{
+    work_thread_lock = SDL_CreateMutex();
+    if (!work_thread_lock)
+        return false;
+
+    SDL_SetAtomicInt(&work_thread_run, 1);
+    SDL_Thread *thread = SDL_CreateThread(work_thread, "emulator", nullptr);
+    if (!thread)
+    {
+        SDL_SetAtomicInt(&work_thread_run, 0);
+        SDL_DestroyMutex(work_thread_lock);
+        return false;
+    }
+
+    bool render_ok = true;
+    while (!LCD_QuitRequested() && SDL_GetAtomicInt(&work_thread_run))
+    {
+        render_ok = LCD_Update();
+        if (!render_ok)
+            break;
         SDL_Delay(15);
     }
 
-    work_thread_run = false;
-    SDL_WaitThread(thread, 0);
+    SDL_SetAtomicInt(&work_thread_run, 0);
+    int status = 0;
+    SDL_WaitThread(thread, &status);
+    SDL_DestroyMutex(work_thread_lock);
+    if (!render_ok)
+        return false;
+    if (status != 0)
+        return SDL_SetError("Emulator stopped after an audio stream error");
+    return true;
 }
 
 void MCU_PatchROM(void)
@@ -1102,7 +1142,7 @@ uint8_t MCU_ReadP0(void)
 uint8_t MCU_ReadP1(void)
 {
     uint8_t data = 0xff;
-    uint32_t button_pressed = (uint32_t)SDL_AtomicGet(&mcu_button_pressed);
+    uint32_t button_pressed = (uint32_t)SDL_GetAtomicInt(&mcu_button_pressed);
 
     if ((mcu_p0_data & 1) == 0)
         data &= ((button_pressed >> 0) & 255) ^ 255;
@@ -1155,111 +1195,85 @@ void unscramble(uint8_t *src, uint8_t *dst, int len)
     }
 }
 
-void audio_callback(void* /*userdata*/, Uint8* stream, int len)
+static void MCU_SetAudioQueueLimit(int stream_rate, int device_rate, int device_frames)
 {
-    len /= 2;
-    memcpy(stream, &sample_buffer[sample_read_ptr], len * 2);
-    memset(&sample_buffer[sample_read_ptr], 0, len * 2);
-    sample_read_ptr += len;
-    sample_read_ptr %= audio_buffer_size;
+    // Keep enough data for resampling without adding unnecessary MIDI latency.
+    const int64_t period_frames = (int64_t(device_frames) * stream_rate + device_rate - 1) / device_rate;
+    const int64_t period_bytes = period_frames * audio_frame_bytes;
+    const int64_t min_bytes = period_bytes + std::max<int64_t>(audio_page_bytes, period_bytes / 2);
+    const int64_t max_bytes = 2 * period_bytes + audio_page_bytes;
+    const int64_t queue_bytes = std::max(min_bytes, std::min<int64_t>(audio_requested_bytes, max_bytes));
+    SDL_SetAtomicInt(&audio_queue_limit, static_cast<int>(std::min<int64_t>(queue_bytes, INT_MAX)));
 }
 
-static const char* audio_format_to_str(int format)
+void MCU_AudioDeviceFormatChanged(uint32_t device)
 {
-    switch(format)
-    {
-    case AUDIO_S8:
-        return "S8";
-    case AUDIO_U8:
-        return "U8";
-    case AUDIO_S16MSB:
-        return "S16MSB";
-    case AUDIO_S16LSB:
-        return "S16LSB";
-    case AUDIO_U16MSB:
-        return "U16MSB";
-    case AUDIO_U16LSB:
-        return "U16LSB";
-    case AUDIO_S32MSB:
-        return "S32MSB";
-    case AUDIO_S32LSB:
-        return "S32LSB";
-    case AUDIO_F32MSB:
-        return "F32MSB";
-    case AUDIO_F32LSB:
-        return "F32LSB";
-    }
-    return "UNK";
+    if (device != audio_device)
+        return;
+
+    SDL_AudioSpec source = {};
+    SDL_AudioSpec actual = {};
+    int device_frames = 0;
+    if (SDL_GetAudioStreamFormat(audio_stream, &source, nullptr) &&
+        SDL_GetAudioDeviceFormat(audio_device, &actual, &device_frames))
+        MCU_SetAudioQueueLimit(source.freq, actual.freq, device_frames);
 }
 
-int MCU_OpenAudio(int deviceIndex, int pageSize, int pageNum)
+static bool MCU_OpenAudio(int device_index, int page_size, int page_count)
 {
-    SDL_AudioSpec spec = {};
-    SDL_AudioSpec spec_actual = {};
+    audio_page_bytes = page_size / audio_frame_bytes * audio_frame_bytes;
+    audio_requested_bytes = audio_page_bytes * page_count;
+    sample_buffer.reserve(audio_page_bytes / sizeof(int16_t) + 2);
 
-    audio_page_size = (pageSize/2)*2; // must be even
-    audio_buffer_size = audio_page_size*pageNum;
-    
-    spec.format = AUDIO_S16SYS;
-    spec.freq = (mcu_mk1 || mcu_jv880) ? 64000 : 66207;
-    spec.channels = 2;
-    spec.callback = audio_callback;
-    spec.samples = audio_page_size / 4;
-    
-    sample_buffer = (short*)calloc(audio_buffer_size, sizeof(short));
-    if (!sample_buffer)
+    SDL_AudioDeviceID device = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    if (device_index != -1)
     {
-        printf("Cannot allocate audio buffer.\n");
-        return 0;
-    }
-    sample_read_ptr = 0;
-    sample_write_ptr = 0;
-    
-    int num = SDL_GetNumAudioDevices(0);
-    if (num == 0)
-    {
-        printf("No audio output device found.\n");
-        return 0;
-    }
-    
-    if (deviceIndex < -1 || deviceIndex >= num)
-    {
-        printf("Out of range audio device index is requested. Default audio output device is selected.\n");
-        deviceIndex = -1;
-    }
-    
-    const char* audioDevicename = deviceIndex == -1 ? "Default device" : SDL_GetAudioDeviceName(deviceIndex, 0);
-    
-    sdl_audio = SDL_OpenAudioDevice(deviceIndex == -1 ? NULL : audioDevicename, 0, &spec, &spec_actual, 0);
-    if (!sdl_audio)
-    {
-        return 0;
+        int count = 0;
+        SDL_AudioDeviceID *devices = SDL_GetAudioPlaybackDevices(&count);
+        if (!devices)
+            return false;
+        if (device_index >= 0 && device_index < count)
+            device = devices[device_index];
+        else
+            fprintf(stderr, "Audio device index out of range. Using the default device.\n");
+        SDL_free(devices);
     }
 
-    printf("Audio device: %s\n", audioDevicename);
+    const SDL_AudioSpec spec = { SDL_AUDIO_S16, 2, (mcu_mk1 || mcu_jv880) ? 64000 : 66207 };
+    const int page_frames = audio_page_bytes / audio_frame_bytes;
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, std::to_string(page_frames).c_str());
+    audio_device = SDL_OpenAudioDevice(device, nullptr);
+    if (!audio_device || !SDL_PauseAudioDevice(audio_device))
+        return false;
 
-    printf("Audio Requested: F=%s, C=%d, R=%d, B=%d\n",
-           audio_format_to_str(spec.format),
-           spec.channels,
-           spec.freq,
-           spec.samples);
+    SDL_AudioSpec actual = {};
+    int device_frames = 0;
+    if (!SDL_GetAudioDeviceFormat(audio_device, &actual, &device_frames))
+        return false;
+    audio_stream = SDL_CreateAudioStream(&spec, &actual);
+    if (!audio_stream || !SDL_BindAudioStream(audio_device, audio_stream))
+        return false;
 
-    printf("Audio Actual: F=%s, C=%d, R=%d, B=%d\n",
-           audio_format_to_str(spec_actual.format),
-           spec_actual.channels,
-           spec_actual.freq,
-           spec_actual.samples);
+    MCU_SetAudioQueueLimit(spec.freq, actual.freq, device_frames);
+
+    const char *name = SDL_GetAudioDeviceName(audio_device);
+    printf("Audio device: %s\n", name ? name : "Default device");
+    printf("Audio Stream: F=%s, C=%d, R=%d, B=%d\n",
+           SDL_GetAudioFormatName(spec.format), spec.channels, spec.freq, page_frames);
+    printf("Audio Device: F=%s, C=%d, R=%d, B=%d\n",
+           SDL_GetAudioFormatName(actual.format), actual.channels, actual.freq, device_frames);
     fflush(stdout);
-
-    SDL_PauseAudioDevice(sdl_audio, 0);
-
-    return 1;
+    return true;
 }
 
-void MCU_CloseAudio(void)
+static void MCU_CloseAudio()
 {
-    SDL_CloseAudio();
-    if (sample_buffer) free(sample_buffer);
+    if (audio_stream)
+        SDL_DestroyAudioStream(audio_stream);
+    if (audio_device)
+        SDL_CloseAudioDevice(audio_device);
+    audio_stream = nullptr;
+    audio_device = 0;
 }
 
 void MCU_PostSample(int *sample)
@@ -1274,9 +1288,8 @@ void MCU_PostSample(int *sample)
         sample[1] = INT16_MAX;
     else if (sample[1] < INT16_MIN)
         sample[1] = INT16_MIN;
-    sample_buffer[sample_write_ptr + 0] = sample[0];
-    sample_buffer[sample_write_ptr + 1] = sample[1];
-    sample_write_ptr = (sample_write_ptr + 2) % audio_buffer_size;
+    sample_buffer.push_back(static_cast<int16_t>(sample[0]));
+    sample_buffer.push_back(static_cast<int16_t>(sample[1]));
 }
 
 void MCU_GA_SetGAInt(int line, int value)
@@ -1349,13 +1362,12 @@ void MIDI_Reset(ResetType resetType)
 
 int main(int argc, char *argv[])
 {
-    (void)argc;
     std::string basePath;
 
     int port = 0;
     int audioDeviceIndex = -1;
-    int pageSize = 512;
-    int pageNum = 32;
+    int pageSize = default_audio_page_bytes;
+    int pageNum = default_audio_page_count;
     bool autodetect = true;
     ResetType resetType = ResetType::NONE;
 
@@ -1374,23 +1386,28 @@ int main(int argc, char *argv[])
             }
             else if (!strncmp(argv[i], "-ab:", 4))
             {
-                char* pColon = argv[i] + 3;
-                
-                if (pColon[1] != 0)
+                char *end = nullptr;
+                const char *size_arg = argv[i] + 4;
+                const long long size = std::strtoll(size_arg, &end, 10);
+                long long count = pageNum;
+                if (*end == ':' && end[1] != '\0')
                 {
-                    pageSize = atoi(++pColon);
-                    pColon = strchr(pColon, ':');
-                    if (pColon && pColon[1] != 0)
-                    {
-                        pageNum = atoi(++pColon);
-                    }
+                    const char *count_arg = end + 1;
+                    count = std::strtoll(count_arg, &end, 10);
                 }
-                
-                // reset both if either is invalid
-                if (pageSize <= 0 || pageNum <= 0)
+                else if (*end == ':')
+                    ++end;
+
+                if (*end == '\0' && size >= audio_frame_bytes && size / audio_frame_bytes <= UINT16_MAX
+                    && count > 0 && count <= INT_MAX / size)
                 {
-                    pageSize = 512;
-                    pageNum = 32;
+                    pageSize = static_cast<int>(size);
+                    pageNum = static_cast<int>(count);
+                }
+                else
+                {
+                    pageSize = default_audio_page_bytes;
+                    pageNum = default_audio_page_count;
                 }
             }
             else if (!strcmp(argv[i], "-mk2"))
@@ -1445,7 +1462,7 @@ int main(int argc, char *argv[])
                 printf("\n");
                 printf("  -p:<port_number>               Set MIDI port.\n");
                 printf("  -a:<device_number>             Set Audio Device index.\n");
-                printf("  -ab:<page_size>:[page_count]   Set Audio Buffer size.\n");
+                printf("  -ab:<page_size>:[page_count]   Set audio page size in bytes and optional page count.\n");
                 printf("\n");
                 printf("  -mk2                           Use SC-55mk2 ROM set.\n");
                 printf("  -st                            Use SC-55st ROM set.\n");
@@ -1718,27 +1735,30 @@ int main(int argc, char *argv[])
     // Close all files as they no longer needed being open
     closeAllR();
 
-    if (SDL_Init(SDL_INIT_AUDIO | SDL_INIT_VIDEO | SDL_INIT_TIMER) < 0)
+    if (!SDL_Init(SDL_INIT_VIDEO))
     {
-        fprintf(stderr, "FATAL ERROR: Failed to initialize the SDL2: %s.\n", SDL_GetError());
-        fflush(stderr);
+        fprintf(stderr, "FATAL ERROR: Failed to initialize SDL3 video: %s\n", SDL_GetError());
+        SDL_Quit();
         return 2;
     }
 
-    if (!MCU_OpenAudio(audioDeviceIndex, pageSize, pageNum))
+    if (!LCD_Init())
     {
-        fprintf(stderr, "FATAL ERROR: Failed to open the audio stream.\n");
-        fflush(stderr);
+        fprintf(stderr, "FATAL ERROR: Failed to initialize the LCD: %s\n", SDL_GetError());
+        LCD_UnInit();
+        SDL_Quit();
         return 2;
     }
 
-    if(!MIDI_Init(port))
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO) || !MCU_OpenAudio(audioDeviceIndex, pageSize, pageNum))
     {
-        fprintf(stderr, "ERROR: Failed to initialize the MIDI Input.\nWARNING: Continuing without MIDI Input...\n");
-        fflush(stderr);
+        fprintf(stderr, "FATAL ERROR: Failed to open the audio stream: %s\n", SDL_GetError());
+        MCU_CloseAudio();
+        LCD_UnInit();
+        SDL_Quit();
+        return 2;
     }
 
-    LCD_Init();
     MCU_Init();
     MCU_PatchROM();
     MCU_Reset();
@@ -1747,12 +1767,17 @@ int main(int argc, char *argv[])
 
     if (resetType != ResetType::NONE) MIDI_Reset(resetType);
     
-    MCU_Run();
+    if (!MIDI_Init(port))
+        fprintf(stderr, "ERROR: Failed to initialize the MIDI Input.\nWARNING: Continuing without MIDI Input...\n");
+
+    const bool success = MCU_Run();
+    if (!success)
+        fprintf(stderr, "FATAL ERROR: Failed to run the emulator: %s\n", SDL_GetError());
 
     MCU_CloseAudio();
     MIDI_Quit();
     LCD_UnInit();
     SDL_Quit();
 
-    return 0;
+    return success ? 0 : 2;
 }

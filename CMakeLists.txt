@@ -1,15 +1,14 @@
-cmake_minimum_required (VERSION 3.2...3.5)
+cmake_minimum_required (VERSION 3.19)
 project (NukedSC55 VERSION 0.2.0 LANGUAGES CXX)
 
-include(FindPkgConfig)
 include(GNUInstallDirs)
 include(CheckCXXCompilerFlag)
 include(CheckFunctionExists)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
-# Prefer C++11 standard
 set(CMAKE_CXX_STANDARD 11)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if(NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
@@ -73,7 +72,6 @@ if(CMAKE_COMPILER_IS_GNUCC OR CMAKE_COMPILER_IS_GNUCXX OR CMAKE_C_COMPILER_ID ST
     else()
         set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=c89")
     endif()
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++98")
 endif()
 
 if(DEFINED CMAKE_BUILD_TYPE)
@@ -146,20 +144,6 @@ function(nuked-sc55_set_nopie _target)
     endif()
 endfunction()
 
-function(nuked-sc55_find_SDL2)
-    if(NOT TARGET ADLMIDI_SDL2)
-        find_package(SDL2 REQUIRED)
-        add_library(ADLMIDI_SDL2 INTERFACE)
-        if(TARGET SDL2::SDL2)
-            target_link_libraries(ADLMIDI_SDL2 INTERFACE SDL2::SDL2)
-        else()
-            string(STRIP ${SDL2_LIBRARIES} SDL2_LIBRARIES)
-            target_include_directories(ADLMIDI_SDL2 INTERFACE ${SDL2_INCLUDE_DIRS})
-            target_link_libraries(ADLMIDI_SDL2 INTERFACE ${SDL2_LIBRARIES})
-        endif()
-    endif()
-endfunction()
-
 #===========================================================================================
 
 if(NOT WIN32)
@@ -169,17 +153,21 @@ if(NOT WIN32)
     endif()
 endif()
 
-include(3rdparty/Utf8Main/utf8main.cmake)
-
-if(NOT WIN32 AND PKG_CONFIG_FOUND)
-    set(USE_RTMIDI TRUE)
-    option(USE_SYSTEM_RTMIDI "Use system libraries for RtMidi" OFF)
+find_package(SDL3 3.2.0 REQUIRED CONFIG COMPONENTS SDL3)
+if(TARGET SDL3::SDL3-static)
+    set(SDL3_TARGET SDL3::SDL3-static)
+else()
+    set(SDL3_TARGET SDL3::SDL3)
 endif()
 
-find_package(SDL2 REQUIRED)
+if(NOT WIN32)
+    set(USE_RTMIDI TRUE)
+endif()
 
 if(USE_RTMIDI)
+    option(USE_SYSTEM_RTMIDI "Use system libraries for RtMidi" OFF)
     if(USE_SYSTEM_RTMIDI)
+        find_package(PkgConfig REQUIRED)
         pkg_check_modules(SYSTEM_RTMIDI rtmidi REQUIRED)
     else()
         include(RtMidi)
@@ -206,19 +194,18 @@ elseif(WIN32)
     list(APPEND SC55_SRC src/midi_win32.cpp)
 endif()
 
-add_executable(nuked-sc55 ${SC55_SRC} ${UTF8MAIN_SRCS})
+add_executable(nuked-sc55 ${SC55_SRC})
 set_nopie(nuked-sc55)
+target_compile_definitions(nuked-sc55 PRIVATE SDL_DISABLE_OLD_NAMES)
+target_link_libraries(nuked-sc55 PRIVATE ${SDL3_TARGET})
 
-if(MSVC)
-    target_compile_definitions(nuked-sc55 PRIVATE WIN32_CONSOLE)
-endif()
-
-if(TARGET SDL2::SDL2)
-    target_link_libraries(nuked-sc55 PRIVATE SDL2::SDL2)
-else()
-    string(STRIP ${SDL2_LIBRARIES} SDL2_LIBRARIES)
-    target_include_directories(nuked-sc55 PRIVATE ${SDL2_INCLUDE_DIRS})
-    target_link_libraries(nuked-sc55 PRIVATE ${SDL2_LIBRARIES})
+get_target_property(SDL3_LIBRARY_TYPE ${SDL3_TARGET} TYPE)
+if(WIN32 AND SDL3_LIBRARY_TYPE STREQUAL "SHARED_LIBRARY")
+    add_custom_command(TARGET nuked-sc55 POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:${SDL3_TARGET}>" "$<TARGET_FILE_DIR:nuked-sc55>"
+        VERBATIM)
+    install(FILES "$<TARGET_FILE:${SDL3_TARGET}>" DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
 
 if(USE_RTMIDI)
@@ -241,22 +228,12 @@ if(APPLE)
 endif()
 
 
-set(SC55_INSTALL_FILES)
-
-# Copy ROM files into runtime directory
-macro(copy_rom_target TargetName TargetFile)
-    add_custom_target(sc55_copy_${TargetName} ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/${TargetFile}")
-    add_custom_command(
-        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${TargetFile}"
-        COMMAND ${CMAKE_COMMAND} -E copy
-                "${CMAKE_CURRENT_SOURCE_DIR}/data/${TargetFile}"
-                "${CMAKE_CURRENT_BINARY_DIR}/${TargetFile}"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/data/${TargetFile}"
-    )
-    list(APPEND SC55_INSTALL_FILES ${CMAKE_CURRENT_BINARY_DIR}/${TargetFile})
-endmacro()
-
-copy_rom_target(back_data back.data)
+add_custom_target(sc55_copy_back_data
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:nuked-sc55>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/data/back.data" "$<TARGET_FILE_DIR:nuked-sc55>/back.data"
+    VERBATIM)
+add_dependencies(nuked-sc55 sc55_copy_back_data)
 
 install(TARGETS nuked-sc55
         EXPORT NukedSC55StaticTargets
@@ -264,5 +241,5 @@ install(TARGETS nuked-sc55
         LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
         ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 
-install(FILES ${SC55_INSTALL_FILES}
+install(FILES data/back.data
         DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/nuked-sc55")
