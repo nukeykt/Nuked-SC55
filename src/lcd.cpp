@@ -18,8 +18,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include "SDL.h"
-#include "SDL_mutex.h"
+#include <SDL3/SDL.h>
 #include "lcd.h"
 #include "lcd_font.h"
 #include "mcu.h"
@@ -158,8 +157,6 @@ static std::string m_back_path = "back.data";
 static uint32_t lcd_buffer[lcd_height_max][lcd_width_max];
 static uint32_t lcd_background[268][741];
 
-static uint32_t lcd_init = 0;
-
 const int button_map_sc55[][2] =
 {
     SDL_SCANCODE_Q, MCU_BUTTON_POWER,
@@ -209,46 +206,37 @@ void LCD_SetBackPath(const std::string &path)
     m_back_path = path;
 }
 
-void LCD_Init(void)
+bool LCD_Init(void)
 {
-    FILE *raw;
+    FILE *raw = Files::utf8_fopen(m_back_path.c_str(), "rb");
+    if (!raw)
+        return SDL_SetError("Could not open LCD background: %s", m_back_path.c_str());
 
-    if(lcd_init)
-        return;
+    const size_t bytes_read = fread(lcd_background, 1, sizeof(lcd_background), raw);
+    fclose(raw);
+    if (bytes_read != sizeof(lcd_background))
+        return SDL_SetError("Could not read LCD background: %s", m_back_path.c_str());
 
     lcd_quit_requested = false;
+    const std::string title = std::string("Nuked SC-55: ") + rs_name[romset];
+    if (!SDL_CreateWindowAndRenderer(title.c_str(), lcd_width, lcd_height, 0, &window, &renderer))
+        return false;
 
-    std::string title = "Nuked SC-55: ";
-
-    title += rs_name[romset];
-
-    window = SDL_CreateWindow(title.c_str(), SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, lcd_width, lcd_height, SDL_WINDOW_SHOWN);
-    if (!window)
-        return;
-
-    renderer = SDL_CreateRenderer(window, -1, 0);
-    if (!renderer)
-        return;
-
-    texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_BGR888, SDL_TEXTUREACCESS_STREAMING, lcd_width, lcd_height);
-
-    if (!texture)
-        return;
-
-    raw = Files::utf8_fopen(m_back_path.c_str(), "rb");
-    if (!raw)
-        return;
-
-    fread(lcd_background, 1, sizeof(lcd_background), raw);
-    fclose(raw);
-
-    lcd_init = 1;
+    texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_XBGR8888, SDL_TEXTUREACCESS_STREAMING, lcd_width, lcd_height);
+    return texture != nullptr;
 }
 
 void LCD_UnInit(void)
 {
-    if(!lcd_init)
-        return;
+    if (texture)
+        SDL_DestroyTexture(texture);
+    if (renderer)
+        SDL_DestroyRenderer(renderer);
+    if (window)
+        SDL_DestroyWindow(window);
+    texture = nullptr;
+    renderer = nullptr;
+    window = nullptr;
 }
 
 uint32_t lcd_col1 = 0x000000;
@@ -392,9 +380,6 @@ void LCD_FontRenderLR(uint8_t ch)
 
 void LCD_Update(void)
 {
-    if (!lcd_init)
-        return;
-
     if (!mcu_cm300 && !mcu_st && !mcu_scb55)
     {
         MCU_WorkThread_Lock();
@@ -498,57 +483,63 @@ void LCD_Update(void)
         MCU_WorkThread_Unlock();
 
         SDL_UpdateTexture(texture, NULL, lcd_buffer, lcd_width_max * 4);
-        SDL_RenderCopy(renderer, texture, NULL, NULL);
+        SDL_RenderTexture(renderer, texture, NULL, NULL);
         SDL_RenderPresent(renderer);
     }
 
     SDL_Event sdl_event;
     while (SDL_PollEvent(&sdl_event))
     {
-        if (sdl_event.type == SDL_KEYDOWN)
-        {
-            if (sdl_event.key.keysym.scancode == SDL_SCANCODE_COMMA)
-                MCU_EncoderTrigger(0);
-            if (sdl_event.key.keysym.scancode == SDL_SCANCODE_PERIOD)
-                MCU_EncoderTrigger(1);
-        }
-
         switch (sdl_event.type)
         {
-            case SDL_QUIT:
+            case SDL_EVENT_QUIT:
+            case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
                 lcd_quit_requested = true;
                 break;
 
-            case SDL_KEYDOWN:
-            case SDL_KEYUP:
+            case SDL_EVENT_AUDIO_DEVICE_FORMAT_CHANGED:
+                MCU_AudioDeviceFormatChanged(sdl_event.adevice.which);
+                break;
+
+            case SDL_EVENT_KEY_DOWN:
+            case SDL_EVENT_KEY_UP:
             {
+                const SDL_Scancode scancode = sdl_event.key.scancode;
+                if (mcu_jv880 && sdl_event.type == SDL_EVENT_KEY_DOWN &&
+                    (scancode == SDL_SCANCODE_COMMA || scancode == SDL_SCANCODE_PERIOD))
+                {
+                    MCU_WorkThread_Lock();
+                    MCU_EncoderTrigger(scancode == SDL_SCANCODE_PERIOD ? 1 : 0);
+                    MCU_WorkThread_Unlock();
+                }
+
                 if (sdl_event.key.repeat)
                     continue;
                 
                 int mask = 0;
-                uint32_t button_pressed = (uint32_t)SDL_AtomicGet(&mcu_button_pressed);
+                uint32_t button_pressed = (uint32_t)SDL_GetAtomicInt(&mcu_button_pressed);
 
                 auto button_map = mcu_jv880 ? button_map_jv880 : button_map_sc55;
                 auto button_size = (mcu_jv880 ? sizeof(button_map_jv880) : sizeof(button_map_sc55)) / sizeof(button_map_sc55[0]);
                 for (size_t i = 0; i < button_size; i++)
                 {
-                    if (button_map[i][0] == sdl_event.key.keysym.scancode)
+                    if (button_map[i][0] == scancode)
                         mask |= (1 << button_map[i][1]);
                 }
 
-                if (sdl_event.type == SDL_KEYDOWN)
+                if (sdl_event.type == SDL_EVENT_KEY_DOWN)
                     button_pressed |= mask;
                 else
                     button_pressed &= ~mask;
 
-                SDL_AtomicSet(&mcu_button_pressed, (int)button_pressed);
+                SDL_SetAtomicInt(&mcu_button_pressed, (int)button_pressed);
 
 #if 0
-                if (sdl_event.key.keysym.scancode >= SDL_SCANCODE_1 && sdl_event.key.keysym.scancode < SDL_SCANCODE_0)
+                if (sdl_event.key.scancode >= SDL_SCANCODE_1 && sdl_event.key.scancode < SDL_SCANCODE_0)
                 {
 #if 0
-                    int kk = sdl_event.key.keysym.scancode - SDL_SCANCODE_1;
-                    if (sdl_event.type == SDL_KEYDOWN)
+                    int kk = sdl_event.key.scancode - SDL_SCANCODE_1;
+                    if (sdl_event.type == SDL_EVENT_KEY_DOWN)
                     {
                         MCU_PostUART(0xc0);
                         MCU_PostUART(118);
@@ -563,9 +554,9 @@ void LCD_Update(void)
                         MCU_PostUART(0);
                     }
 #endif
-                    int kk = sdl_event.key.keysym.scancode - SDL_SCANCODE_1;
+                    int kk = sdl_event.key.scancode - SDL_SCANCODE_1;
                     const int patch = 47;
-                    if (sdl_event.type == SDL_KEYDOWN)
+                    if (sdl_event.type == SDL_EVENT_KEY_DOWN)
                     {
                         static int bend = 0x2000;
                         if (kk == 4)

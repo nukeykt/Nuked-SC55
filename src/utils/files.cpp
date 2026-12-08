@@ -50,7 +50,7 @@ static std::string WStr2Str(const std::wstring &wstr)
 }
 #else
 #if defined(__ANDROID__)
-#   include <SDL2/SDL_rwops.h>
+#   include <SDL3/SDL_iostream.h>
 #endif
 #include <unistd.h>
 #include <fcntl.h>         // open
@@ -197,10 +197,10 @@ bool Files::fileExists(const std::string &path)
     return PathFileExistsW(wpath.c_str()) == TRUE;
 
 #elif defined(__ANDROID__)
-    SDL_RWops *ops = SDL_RWFromFile(path.c_str(), "rb");
-    if(ops)
+    SDL_IOStream *stream = SDL_IOFromFile(path.c_str(), "rb");
+    if(stream)
     {
-        SDL_RWclose(ops);
+        SDL_CloseIO(stream);
         return true;
     }
 

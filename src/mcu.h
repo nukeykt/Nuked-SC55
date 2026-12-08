@@ -18,7 +18,7 @@
 
 #include <stdint.h>
 #include "mcu_interrupt.h"
-#include "SDL_atomic.h"
+#include <SDL3/SDL_atomic.h>
 
 enum {
     DEV_P1DDR = 0x00,
@@ -436,7 +436,7 @@ extern int mcu_jv880;
 extern int mcu_scb55;
 extern int mcu_sc155;
 
-extern SDL_atomic_t mcu_button_pressed;
+extern SDL_AtomicInt mcu_button_pressed;
 
 static const uint32_t uart_buffer_size = 8192;
 extern uint32_t uart_write_ptr;
@@ -451,6 +451,7 @@ void MCU_GA_SetGAInt(int line, int value);
 
 void MCU_EncoderTrigger(int dir);
 
+void MCU_AudioDeviceFormatChanged(uint32_t device);
 void MCU_PostSample(int *sample);
 void MCU_PostUART(uint8_t data);
 
