@@ -152,6 +152,14 @@ static SDL_Window *window;
 static SDL_Renderer *renderer;
 static SDL_Texture *texture;
 
+#if defined(SDL_PLATFORM_WINDOWS)
+static constexpr const char *lcd_renderer_name = "direct3d12";
+#elif defined(SDL_PLATFORM_MACOS)
+static constexpr const char *lcd_renderer_name = "metal";
+#else
+static constexpr const char *lcd_renderer_name = "vulkan";
+#endif
+
 static std::string m_back_path = "back.data";
 
 static uint32_t lcd_buffer[lcd_height_max][lcd_width_max];
@@ -219,11 +227,23 @@ bool LCD_Init(void)
 
     lcd_quit_requested = false;
     const std::string title = std::string("Nuked SC-55: ") + rs_name[romset];
-    if (!SDL_CreateWindowAndRenderer(title.c_str(), lcd_width, lcd_height, 0, &window, &renderer))
+    window = SDL_CreateWindow(title.c_str(), lcd_width, lcd_height, SDL_WINDOW_HIDDEN);
+    if (!window)
         return false;
 
+    renderer = SDL_CreateRenderer(window, lcd_renderer_name);
+    if (!renderer)
+    {
+        const std::string error = SDL_GetError();
+        return SDL_SetError("Failed to create the required %s renderer: %s", lcd_renderer_name, error.c_str());
+    }
+
     texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_XBGR8888, SDL_TEXTUREACCESS_STREAMING, lcd_width, lcd_height);
-    return texture != nullptr;
+    if (!texture || !SDL_ShowWindow(window))
+        return false;
+
+    printf("LCD renderer: %s\n", SDL_GetRendererName(renderer));
+    return true;
 }
 
 void LCD_UnInit(void)
@@ -378,7 +398,7 @@ void LCD_FontRenderLR(uint8_t ch)
     }
 }
 
-void LCD_Update(void)
+bool LCD_Update(void)
 {
     if (!mcu_cm300 && !mcu_st && !mcu_scb55)
     {
@@ -482,9 +502,10 @@ void LCD_Update(void)
 
         MCU_WorkThread_Unlock();
 
-        SDL_UpdateTexture(texture, NULL, lcd_buffer, lcd_width_max * 4);
-        SDL_RenderTexture(renderer, texture, NULL, NULL);
-        SDL_RenderPresent(renderer);
+        if (!SDL_UpdateTexture(texture, NULL, lcd_buffer, lcd_width_max * 4) ||
+            !SDL_RenderTexture(renderer, texture, NULL, NULL) ||
+            !SDL_RenderPresent(renderer))
+            return false;
     }
 
     SDL_Event sdl_event;
@@ -492,6 +513,10 @@ void LCD_Update(void)
     {
         switch (sdl_event.type)
         {
+            case SDL_EVENT_RENDER_DEVICE_LOST:
+            case SDL_EVENT_RENDER_DEVICE_RESET:
+                return SDL_SetError("The %s rendering device was lost or reset", lcd_renderer_name);
+
             case SDL_EVENT_QUIT:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
                 lcd_quit_requested = true;
@@ -633,5 +658,6 @@ void LCD_Update(void)
             }
         }
     }
+    return true;
 }
 

@@ -1104,9 +1104,12 @@ static bool MCU_Run()
         return false;
     }
 
+    bool render_ok = true;
     while (!LCD_QuitRequested() && SDL_GetAtomicInt(&work_thread_run))
     {
-        LCD_Update();
+        render_ok = LCD_Update();
+        if (!render_ok)
+            break;
         SDL_Delay(15);
     }
 
@@ -1114,6 +1117,8 @@ static bool MCU_Run()
     int status = 0;
     SDL_WaitThread(thread, &status);
     SDL_DestroyMutex(work_thread_lock);
+    if (!render_ok)
+        return false;
     if (status != 0)
         return SDL_SetError("Emulator stopped after an audio stream error");
     return true;
@@ -1730,17 +1735,9 @@ int main(int argc, char *argv[])
     // Close all files as they no longer needed being open
     closeAllR();
 
-    if (!SDL_Init(SDL_INIT_AUDIO | SDL_INIT_VIDEO))
+    if (!SDL_Init(SDL_INIT_VIDEO))
     {
-        fprintf(stderr, "FATAL ERROR: Failed to initialize SDL3: %s\n", SDL_GetError());
-        SDL_Quit();
-        return 2;
-    }
-
-    if (!MCU_OpenAudio(audioDeviceIndex, pageSize, pageNum))
-    {
-        fprintf(stderr, "FATAL ERROR: Failed to open the audio stream: %s\n", SDL_GetError());
-        MCU_CloseAudio();
+        fprintf(stderr, "FATAL ERROR: Failed to initialize SDL3 video: %s\n", SDL_GetError());
         SDL_Quit();
         return 2;
     }
@@ -1749,7 +1746,15 @@ int main(int argc, char *argv[])
     {
         fprintf(stderr, "FATAL ERROR: Failed to initialize the LCD: %s\n", SDL_GetError());
         LCD_UnInit();
+        SDL_Quit();
+        return 2;
+    }
+
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO) || !MCU_OpenAudio(audioDeviceIndex, pageSize, pageNum))
+    {
+        fprintf(stderr, "FATAL ERROR: Failed to open the audio stream: %s\n", SDL_GetError());
         MCU_CloseAudio();
+        LCD_UnInit();
         SDL_Quit();
         return 2;
     }
