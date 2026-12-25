@@ -1379,7 +1379,7 @@ void SM_UpdateTimer(void)
             else
                 sm_timer_prescaler--;
         }
-        sm_timer_cycles += 16;
+        sm_timer_cycles += 16 * 12; // f(XIN)/16, 12 cycles per 10MHz sub-MCU clock
     }
 }
 
